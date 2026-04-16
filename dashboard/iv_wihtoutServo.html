@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IV drip monitor</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: system-ui, sans-serif; background: #f5f5f5;
+         color: #1a1a1a; padding: 24px; }
+  h1   { font-size: 20px; font-weight: 500; margin-bottom: 24px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px;
+          max-width: 700px; }
+  .card { background: #fff; border: 1px solid #e0e0e0; border-radius: 10px;
+          padding: 20px; }
+  .card.full { grid-column: 1 / -1; }
+  .label { font-size: 12px; color: #666; margin-bottom: 6px; }
+  .value { font-size: 28px; font-weight: 500; }
+  .unit  { font-size: 14px; color: #888; margin-left: 4px; }
+  .bar-bg { background: #eee; border-radius: 6px; height: 12px;
+             margin-top: 10px; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 6px;
+               transition: width 0.5s, background 0.3s; }
+  .status { font-size: 15px; font-weight: 500; padding: 12px 18px;
+             border-radius: 8px; text-align: center; }
+  .ok    { background: #e6f7ee; color: #0a6b3a; }
+  .alarm { background: #fde8e8; color: #c0392b;
+            animation: pulse 1s infinite; }
+  @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.6} }
+  button { padding: 10px 22px; border: 1px solid #ccc; border-radius: 8px;
+            background: #fff; cursor: pointer; font-size: 14px;
+            margin-top: 12px; }
+  button:hover { background: #f0f0f0; }
+  .dot { display: inline-block; width: 8px; height: 8px;
+          border-radius: 50%; margin-right: 6px; }
+  .dot.on  { background: #27ae60; }
+  .dot.off { background: #ccc; }
+  small { font-size: 11px; color: #aaa; }
+</style>
+</head>
+<body>
+<h1>IV drip monitor — doctor portal</h1>
+
+<div class="grid">
+
+  <div class="card full" id="statusCard">
+    <div class="status ok" id="statusBox">Waiting for data...</div>
+  </div>
+
+  <div class="card">
+    <div class="label">Sensor reading (normalised)</div>
+    <div class="value" id="normVal">—<span class="unit"></span></div>
+    <div class="bar-bg">
+      <div class="bar-fill" id="normBar" style="width:0%;background:#378ADD"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="label">Deviation from target</div>
+    <div class="value" id="devVal">—<span class="unit">%</span></div>
+    <div class="bar-bg">
+      <div class="bar-fill" id="devBar" style="width:0%;background:#27ae60"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="label">Raw ADC value (0–4095)</div>
+    <div class="value" id="rawVal">—</div>
+    <small>Higher = less absorption = lower concentration</small>
+  </div>
+
+  <div class="card">
+    <div class="label">Target ratio (hardcoded)</div>
+    <div class="value" id="targetVal">—</div>
+    <div class="label" style="margin-top:8px">
+      Tolerance: ±<span id="tolVal">—</span>%
+    </div>
+  </div>
+
+  <div class="card full">
+    <div class="label">Calibration</div>
+    <p style="font-size:13px;color:#555;margin-bottom:4px">
+      Run pure saline through the tube, then press calibrate.
+      This sets the baseline for all future measurements.
+    </p>
+    <button onclick="calibrate()">Calibrate baseline</button>
+    <span id="calStatus" style="margin-left:12px;font-size:13px;color:#888"></span>
+  </div>
+
+  <div class="card full">
+    <div class="label">
+      <span class="dot" id="connDot"></span>
+      Connection — ESP32 at <code id="ipDisplay"></code>
+    </div>
+    <small id="lastUpdate">Never updated</small>
+  </div>
+
+</div>
+
+<script>
+  const ESP32_IP  = "10.223.154.43";   // ← CHANGE THIS to your ESP32's IP
+  const DATA_URL  = `http://${ESP32_IP}/data`;
+  const CAL_URL   = `http://${ESP32_IP}/calibrate`;
+  const POLL_MS   = 1500;              // poll every 1.5 seconds
+
+  document.getElementById("ipDisplay").textContent = ESP32_IP;
+
+  async function fetchData() {
+    try {
+      const res  = await fetch(DATA_URL, { signal: AbortSignal.timeout(2000) });
+      const d    = await res.json();
+
+      document.getElementById("normVal").childNodes[0].nodeValue =
+        d.adc_norm.toFixed(3);
+      document.getElementById("rawVal").textContent  = d.adc_raw;
+      document.getElementById("devVal").childNodes[0].nodeValue =
+        d.deviation.toFixed(1);
+      document.getElementById("targetVal").textContent = d.target.toFixed(2);
+      document.getElementById("tolVal").textContent   = d.tolerance.toFixed(0);
+
+      // Bars
+      const normPct = Math.min(d.adc_norm * 100, 100);
+      document.getElementById("normBar").style.width = normPct + "%";
+
+      const devPct  = Math.min(d.deviation / d.tolerance * 100, 100);
+      const devBar  = document.getElementById("devBar");
+      devBar.style.width      = devPct + "%";
+      devBar.style.background = d.alarm ? "#e74c3c" : "#27ae60";
+
+      // Status
+      const box = document.getElementById("statusBox");
+      if (!d.calibrated) {
+        box.className  = "status ok";
+        box.textContent = "Not calibrated — press calibrate with pure carrier flowing";
+      } else if (d.alarm) {
+        box.className  = "status alarm";
+        box.textContent = "ALARM — deviation " + d.deviation.toFixed(1) +
+                          "% exceeds " + d.tolerance.toFixed(0) + "% tolerance";
+      } else {
+        box.className  = "status ok";
+        box.textContent = "OK — ratio within tolerance (" +
+                          d.deviation.toFixed(1) + "% deviation)";
+      }
+
+      document.getElementById("connDot").className = "dot on";
+      document.getElementById("lastUpdate").textContent =
+        "Last updated: " + new Date().toLocaleTimeString();
+
+    } catch (e) {
+      document.getElementById("connDot").className = "dot off";
+      document.getElementById("statusBox").className = "status alarm";
+      document.getElementById("statusBox").textContent =
+        "Cannot reach ESP32 — check IP and WiFi";
+    }
+  }
+
+  async function calibrate() {
+    const el = document.getElementById("calStatus");
+    el.textContent = "Calibrating...";
+    try {
+      const res  = await fetch(CAL_URL);
+      const text = await res.text();
+      el.textContent = "Done. " + text;
+    } catch (e) {
+      el.textContent = "Failed — ESP32 not reachable";
+    }
+  }
+
+  fetchData();
+  setInterval(fetchData, POLL_MS);
+</script>
+</body>
+</html>

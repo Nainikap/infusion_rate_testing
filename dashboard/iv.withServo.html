@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IV drip monitor</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:system-ui,sans-serif;background:#f5f5f5;color:#1a1a1a;padding:24px}
+  h1{font-size:20px;font-weight:500;margin-bottom:24px}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;max-width:720px}
+  .card{background:#fff;border:1px solid #e0e0e0;border-radius:10px;padding:20px}
+  .card.full{grid-column:1/-1}
+  .label{font-size:12px;color:#666;margin-bottom:6px}
+  .value{font-size:28px;font-weight:500}
+  .unit{font-size:14px;color:#888;margin-left:4px}
+  .bar-bg{background:#eee;border-radius:6px;height:12px;margin-top:10px;overflow:hidden}
+  .bar-fill{height:100%;border-radius:6px;transition:width .5s,background .3s}
+  .status{font-size:15px;font-weight:500;padding:14px 18px;border-radius:8px;text-align:center}
+  .ok{background:#e6f7ee;color:#0a6b3a}
+  .warning{background:#fff8e1;color:#856404}
+  .alarm{background:#fde8e8;color:#c0392b;animation:pulse 1s infinite}
+  .clamped{background:#1a1a2e;color:#e0e0e0;font-size:16px}
+  @keyframes pulse{0%,100%{opacity:1}50%{opacity:.6}}
+  .btn-row{display:flex;gap:10px;margin-top:14px;flex-wrap:wrap}
+  button{padding:10px 20px;border:1px solid #ccc;border-radius:8px;
+         background:#fff;cursor:pointer;font-size:14px;font-weight:500}
+  button:hover{background:#f0f0f0}
+  .btn-danger{border-color:#e74c3c;color:#e74c3c}
+  .btn-danger:hover{background:#fde8e8}
+  .btn-safe{border-color:#27ae60;color:#27ae60}
+  .btn-safe:hover{background:#e6f7ee}
+  .btn-warn{border-color:#f39c12;color:#f39c12}
+  .btn-warn:hover{background:#fff8e1}
+  .clamp-indicator{display:flex;align-items:center;gap:10px;
+                   padding:12px;border-radius:8px;margin-top:10px}
+  .clamp-open{background:#e6f7ee;border:1px solid #27ae60}
+  .clamp-closed{background:#1a1a2e;border:1px solid #555;color:#e0e0e0}
+  .dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px}
+  .dot.on{background:#27ae60}.dot.off{background:#ccc}
+  .dot.red{background:#e74c3c}
+  .progress-ring{font-size:12px;color:#888;margin-top:6px}
+  small{font-size:11px;color:#aaa}
+  .timeline{height:6px;background:#eee;border-radius:3px;margin-top:8px;overflow:hidden}
+  .timeline-fill{height:100%;background:#f39c12;border-radius:3px;transition:width .5s}
+</style>
+</head>
+<body>
+<h1>IV drip monitor — doctor portal</h1>
+
+<div class="grid">
+
+  <!-- Main status -->
+  <div class="card full">
+    <div class="status ok" id="statusBox">Waiting for data...</div>
+  </div>
+
+  <!-- Sensor reading -->
+  <div class="card">
+    <div class="label">Sensor reading (normalised)</div>
+    <div class="value" id="normVal">—</div>
+    <div class="bar-bg">
+      <div class="bar-fill" id="normBar" style="width:0%;background:#378ADD"></div>
+    </div>
+  </div>
+
+  <!-- Deviation -->
+  <div class="card">
+    <div class="label">Deviation from target</div>
+    <div class="value" id="devVal">—<span class="unit">%</span></div>
+    <div class="bar-bg">
+      <div class="bar-fill" id="devBar" style="width:0%;background:#27ae60"></div>
+    </div>
+    <div class="progress-ring" id="debounceInfo"></div>
+    <div class="timeline">
+      <div class="timeline-fill" id="debounceBar" style="width:0%"></div>
+    </div>
+  </div>
+
+  <!-- Raw ADC -->
+  <div class="card">
+    <div class="label">Raw ADC (0–4095)</div>
+    <div class="value" id="rawVal">—</div>
+    <small>Lower value = more absorption = higher concentration</small>
+  </div>
+
+  <!-- Clamp status -->
+  <div class="card">
+    <div class="label">Tube clamp status</div>
+    <div class="clamp-indicator clamp-open" id="clampIndicator">
+      <span id="clampDot" class="dot on"></span>
+      <span id="clampText">Tube open — flow active</span>
+    </div>
+  </div>
+
+  <!-- Doctor controls -->
+  <div class="card full">
+    <div class="label">Doctor controls</div>
+    <p style="font-size:13px;color:#555;margin-bottom:4px">
+      Emergency stop closes the servo clamp immediately.
+      Release reopens after you have resolved the issue.
+      The clamp also fires automatically after a sustained alarm.
+    </p>
+    <div class="btn-row">
+      <button class="btn-danger" onclick="doClamp()">
+        Emergency stop — clamp tube now
+      </button>
+      <button class="btn-safe" onclick="doRelease()">
+        Release clamp — resume flow
+      </button>
+      <button class="btn-warn" onclick="doCalibrate()">
+        Calibrate baseline
+      </button>
+    </div>
+    <div style="margin-top:10px;font-size:13px;color:#888" id="ctrlFeedback"></div>
+  </div>
+
+  <!-- Alarm log -->
+  <div class="card full">
+    <div class="label">Event log</div>
+    <div id="logBox" style="font-size:12px;color:#555;max-height:140px;
+         overflow-y:auto;font-family:monospace;line-height:1.8"></div>
+  </div>
+
+  <!-- Connection -->
+  <div class="card full">
+    <div class="label">
+      <span class="dot on" id="connDot"></span>
+      ESP32 at <code id="ipDisplay"></code>
+    </div>
+    <small id="lastUpdate">Never</small>
+  </div>
+
+</div>
+
+<script>
+  const ESP32_IP = "192.168.1.XXX";   // ← CHANGE THIS
+  const BASE     = `http://${ESP32_IP}`;
+  const POLL_MS  = 1500;
+  const DEBOUNCE = 10;   // must match firmware
+
+  document.getElementById("ipDisplay").textContent = ESP32_IP;
+
+  let prevClamped  = false;
+  let prevAlarm    = false;
+  const logLines   = [];
+
+  function addLog(msg) {
+    const t = new Date().toLocaleTimeString();
+    logLines.unshift(`[${t}] ${msg}`);
+    if (logLines.length > 40) logLines.pop();
+    document.getElementById("logBox").innerHTML =
+      logLines.map(l => `<div>${l}</div>`).join("");
+  }
+
+  async function fetchData() {
+    try {
+      const res = await fetch(BASE + "/data",
+        { signal: AbortSignal.timeout(2000) });
+      const d   = await res.json();
+
+      // Norm bar
+      const np = Math.min(d.adc_norm * 100, 100);
+      document.getElementById("normVal").textContent = d.adc_norm.toFixed(3);
+      document.getElementById("normBar").style.width = np + "%";
+
+      // Deviation bar
+      document.getElementById("rawVal").textContent = d.adc_raw;
+      document.getElementById("devVal").childNodes[0].nodeValue =
+        d.deviation.toFixed(1);
+      const dp  = Math.min(d.deviation / d.tolerance * 100, 100);
+      const db  = document.getElementById("devBar");
+      db.style.width      = dp + "%";
+      db.style.background = d.alarm ? "#e74c3c" : "#27ae60";
+
+      // Debounce progress
+      if (d.alarm && !d.clamped && d.alarm_secs > 0) {
+        const pct = Math.min(d.alarm_secs / DEBOUNCE * 100, 100);
+        document.getElementById("debounceInfo").textContent =
+          `Auto-clamp in ${Math.max(0, DEBOUNCE - d.alarm_secs)}s...`;
+        document.getElementById("debounceBar").style.width = pct + "%";
+      } else {
+        document.getElementById("debounceInfo").textContent = "";
+        document.getElementById("debounceBar").style.width = "0%";
+      }
+
+      // Status box
+      const box = document.getElementById("statusBox");
+      if (!d.calibrated) {
+        box.className   = "status warning";
+        box.textContent = "Not calibrated — run saline and press Calibrate";
+      } else if (d.clamped) {
+        box.className   = "status clamped";
+        box.textContent =
+          "TUBE CLAMPED — flow stopped. Review and press Release when safe.";
+      } else if (d.alarm) {
+        box.className   = "status alarm";
+        box.textContent = `ALARM — deviation ${d.deviation.toFixed(1)}% ` +
+          `exceeds ${d.tolerance}% tolerance. Auto-clamp in ` +
+          `${Math.max(0, DEBOUNCE - d.alarm_secs)}s`;
+      } else {
+        box.className   = "status ok";
+        box.textContent = `OK — deviation ${d.deviation.toFixed(1)}% ` +
+          `within ±${d.tolerance}% tolerance`;
+      }
+
+      // Clamp indicator
+      const ci = document.getElementById("clampIndicator");
+      const ct = document.getElementById("clampText");
+      const cd = document.getElementById("clampDot");
+      if (d.clamped) {
+        ci.className = "clamp-indicator clamp-closed";
+        ct.textContent = "Tube CLAMPED — flow stopped";
+        cd.className   = "dot red";
+      } else {
+        ci.className = "clamp-indicator clamp-open";
+        ct.textContent = "Tube open — flow active";
+        cd.className   = "dot on";
+      }
+
+      // Log events on state change
+      if (d.alarm && !prevAlarm)
+        addLog("ALARM triggered — deviation " + d.deviation.toFixed(1) + "%");
+      if (!d.alarm && prevAlarm)
+        addLog("Alarm cleared");
+      if (d.clamped && !prevClamped)
+        addLog("Tube CLAMPED");
+      if (!d.clamped && prevClamped)
+        addLog("Tube released — flow resumed");
+
+      prevAlarm   = d.alarm;
+      prevClamped = d.clamped;
+
+      document.getElementById("connDot").className  = "dot on";
+      document.getElementById("lastUpdate").textContent =
+        "Last updated: " + new Date().toLocaleTimeString();
+
+    } catch (e) {
+      document.getElementById("connDot").className  = "dot off";
+      document.getElementById("statusBox").className = "status alarm";
+      document.getElementById("statusBox").textContent =
+        "Cannot reach ESP32 — check IP and WiFi";
+    }
+  }
+
+  async function doClamp() {
+    const fb = document.getElementById("ctrlFeedback");
+    fb.textContent = "Sending clamp command...";
+    try {
+      await fetch(BASE + "/clamp");
+      fb.textContent = "Clamp command sent.";
+      addLog("Doctor manually clamped tube");
+    } catch { fb.textContent = "Failed — ESP32 unreachable"; }
+  }
+
+  async function doRelease() {
+    const fb = document.getElementById("ctrlFeedback");
+    fb.textContent = "Sending release command...";
+    try {
+      await fetch(BASE + "/release");
+      fb.textContent = "Release command sent.";
+      addLog("Doctor released clamp — flow resumed");
+    } catch { fb.textContent = "Failed — ESP32 unreachable"; }
+  }
+
+  async function doCalibrate() {
+    const fb = document.getElementById("ctrlFeedback");
+    fb.textContent = "Calibrating...";
+    try {
+      const res  = await fetch(BASE + "/calibrate");
+      const text = await res.text();
+      fb.textContent = "Done. " + text;
+      addLog("Baseline calibrated");
+    } catch { fb.textContent = "Failed — ESP32 unreachable"; }
+  }
+
+  fetchData();
+  setInterval(fetchData, POLL_MS);
+</script>
+</body>
+</html>
